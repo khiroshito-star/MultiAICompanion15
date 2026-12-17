@@ -1,0 +1,132 @@
+name: Build Multi-AI Companion APK from zip
+
+on:
+  push:
+    paths:
+      - "MultiAICompanion15.zip"
+      - ".github/workflows/build.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Unzip the project
+        run: |
+          if [ ! -f MultiAICompanion15.zip ]; then
+            echo "::error::MultiAICompanion15.zip is not in the top folder of the repository."
+            exit 1
+          fi
+          rm -rf "$RUNNER_TEMP/src"
+          mkdir -p "$RUNNER_TEMP/src"
+          unzip -q MultiAICompanion15.zip -d "$RUNNER_TEMP/src"
+          settings=$(find "$RUNNER_TEMP/src" \( -name settings.gradle.kts -o -name settings.gradle \) | head -n 1)
+          if [ -z "$settings" ]; then
+            echo "::error::settings.gradle(.kts) is not inside the zip."
+            exit 1
+          fi
+          echo "PROJECT=$(dirname "$settings")" >> "$GITHUB_ENV"
+
+      - name: Use a Maven Central mirror (avoids HTTP 429)
+        run: |
+          cat > "$RUNNER_TEMP/mirror.init.gradle" <<'INIT'
+          beforeSettings { settings ->
+            def mirror = { repos ->
+              repos.maven {
+                url = uri("https://maven-central.storage-download.googleapis.com/maven2/")
+                content {
+                  // Google's own libraries only exist on google(); never ask the mirror for them.
+                  excludeGroupByRegex("com\\.android(\\..*)?")
+                  excludeGroupByRegex("androidx(\\..*)?")
+                  excludeGroupByRegex("com\\.google\\.android(\\..*)?")
+                  excludeGroupByRegex("com\\.google\\.testing(\\..*)?")
+                }
+              }
+            }
+            mirror(settings.pluginManagement.repositories)
+            mirror(settings.dependencyResolutionManagement.repositories)
+          }
+          INIT
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Prepare the Android SDK (already on the runner)
+        run: |
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+          sdkmanager_bin="$(ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | head -n 1)"
+          yes | "$sdkmanager_bin" --licenses > /dev/null || true
+          "$sdkmanager_bin" "platforms;android-35" "build-tools;35.0.0" > /dev/null
+          echo "sdk.dir=$ANDROID_HOME" > "$PROJECT/local.properties"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+          cache-disabled: true
+
+      - name: Build (retries only on network errors)
+        run: |
+          log="$RUNNER_TEMP/build.log"
+          opts="-Dorg.gradle.internal.http.connectionTimeout=120000 \
+                -Dorg.gradle.internal.http.socketTimeout=120000 \
+                -Dorg.gradle.internal.repository.max.retries=10 \
+                -Dorg.gradle.internal.repository.initial.backoff=2000"
+          for attempt in 1 2 3; do
+            echo "Build attempt $attempt"
+            if gradle -I "$RUNNER_TEMP/mirror.init.gradle" -p "$PROJECT" :app:assembleDebug \
+                 --no-daemon --stacktrace --console=plain $opts > "$log" 2>&1; then
+              tail -n 5 "$log"
+              exit 0
+            fi
+            {
+              echo "## Build failed (attempt $attempt)"
+              echo '```'
+              grep -E '^e: |^e: file|error:' "$log" | head -n 40
+              awk '/What went wrong/{f=1} f{print} /^\* Try:/{if(f) exit}' "$log" | head -n 40
+              echo '```'
+            } > "$RUNNER_TEMP/summary.md"
+            cat "$RUNNER_TEMP/summary.md"
+            cat "$RUNNER_TEMP/summary.md" >> "$GITHUB_STEP_SUMMARY"
+            if grep -qE 'status code (429|5[0-9][0-9])|timed out|Connection reset|Could not GET|Read timed out' "$log"; then
+              echo "Network problem, retrying..."
+              sleep $((attempt * 30))
+            else
+              echo "Not a network problem, stopping."
+              break
+            fi
+          done
+          echo "::error::The build failed. Open the run Summary page for the exact error lines."
+          exit 1
+
+      - name: Save the full build log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: ${{ runner.temp }}/build.log
+          if-no-files-found: ignore
+
+      - name: Collect the APK
+        run: |
+          mkdir -p output
+          cp "$PROJECT/app/build/outputs/apk/debug/app-debug.apk" output/MultiAICompanion.apk
+
+      - name: Upload the APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: MultiAICompanion-APK
+          path: output/MultiAICompanion.apk
+          if-no-files-found: error
